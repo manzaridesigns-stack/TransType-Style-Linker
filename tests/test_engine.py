@@ -306,6 +306,10 @@ class TestEngineV3(unittest.TestCase):
         self.assertEqual(req.full_url, "https://namecheck.fontdata.com/api/?q=Helvetica+Neue")
         self.assertEqual(res["exact"], 9)
         self.assertEqual(res["similar"], 58)
+        self.assertEqual(res["confidence"]["1.0"], 9)
+        self.assertEqual(res["confidence"]["0.9"], 12)
+        self.assertEqual(res["confidence"]["0.5"], 98)
+        self.assertEqual(res["confidence"]["0.3"], 0)
         self.assertEqual(res["trademark"], "MONOTYPE IMAGING INC.")
         self.assertEqual(res["url"], "https://namecheck.fontdata.com/?q=Helvetica+Neue")
 

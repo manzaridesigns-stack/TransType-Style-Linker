@@ -25,12 +25,12 @@ Configuring multi-weight, multi-width, and variable font families manually often
   - **MyFonts / TransType**: Abbreviates Windows family names and always writes Name IDs 16 & 17.
   - **Adobe**: Abbreviates only when limits require it; omits IDs 16 & 17 when redundant with IDs 1 & 2.
   - **Google Fonts**: Folds width into the typographic family name, joins multi-word weights (`SemiBold`), and warns on non-standard Google Fonts weight names.
-- **4 Synchronized Views**:
+- **5 Synchronized Views**:
   - `Grid`: Visual 4-way RIBBI matrix.
   - `Table`: Editable `weightClass`, `widthClass`, and `Windows family` inspector.
   - `Changes`: Exact diff (`Current → New`) preview before clicking **Apply to Font**.
   - `Checks`: Real-time validation audit covering Name IDs `1, 2, 3, 4, 6, 16, 17`, RIBBI collisions, and variable font setup.
-- **Name Availability & Trademark Check (`namecheck.fontdata.com`)**: Click **Name Check** to query Fontdata's public API on demand for exact/similar typeface matches and USPTO trademark records. Double-click the result row in **Checks** to open the full Fontdata report in your browser. *(Advisories only — absence from Fontdata is not legal clearance.)*
+  - `Name Check`: Native Fontdata dashboard (`namecheck.fontdata.com`) queried on demand to check exact/similar typeface matches, USPTO trademark records, and full confidence breakdown (`30%–100%`). Test alternative family names directly, open the full web report in your browser, or click **Set Family** to apply a clean name and recompute all instances. *(Advisory only — absence from Fontdata is not legal clearance.)*
 - **Safe Apply, Verify & Revert**: Captures a full snapshot prior to writing, re-reads the font afterwards to verify zero mismatches, and supports one-click **Revert**.
 - **Bilingual UI**: Automatically displays in English or Italian based on macOS system language.
 

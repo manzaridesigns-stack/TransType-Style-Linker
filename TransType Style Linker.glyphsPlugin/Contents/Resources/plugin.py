@@ -33,7 +33,8 @@ try:
     from AppKit import (
         NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
         NSLineBreakByTruncatingTail, NSMenuItem, NSMutableParagraphStyle,
-        NSParagraphStyleAttributeName, NSRectFill, NSView, NSViewWidthSizable, NSWorkspace,
+        NSParagraphStyleAttributeName, NSRectFill, NSTextAlignmentRight, NSView,
+        NSViewHeightSizable, NSViewWidthSizable, NSWorkspace,
     )
     from Foundation import NSLocale, NSMakeRect, NSOperationQueue, NSString, NSURL
     from GlyphsApp import GSCustomParameter, Glyphs, WINDOW_MENU
@@ -857,14 +858,18 @@ def check_fontdata_name(family_name, timeout=6.0):
         msg = payload["error"].get("message") if isinstance(payload["error"], dict) else str(payload["error"])
         raise RuntimeError(msg or "Fontdata API error")
     data = payload.get("data") or {}
-    conf = data.get("confidence") or {}
-    exact = int(conf.get("1.0", 0) or 0)
-    similar = int(conf.get("0.9", 0) or 0) + int(conf.get("0.8", 0) or 0)
+    conf_raw = data.get("confidence") or {}
+    confidence = {}
+    for k in ("1.0", "0.9", "0.8", "0.5", "0.4", "0.3"):
+        confidence[k] = int(conf_raw.get(k, 0) or 0)
+    exact = confidence["1.0"]
+    similar = confidence["0.9"] + confidence["0.8"]
     trademark = data.get("trademark") or False
     return {
         "query": data.get("query") or query,
         "exact": exact,
         "similar": similar,
+        "confidence": confidence,
         "trademark": trademark,
         "url": FONTDATA_WEB_URL + "?" + qs,
     }
@@ -888,9 +893,11 @@ if HAVE_GLYPHS:
             return NSColor.controlAccentColor()
         return NSColor.selectedControlColor()
 
-    def _draw_text(text, x, y, w, h, size=12, color=None, semibold=False):
+    def _draw_text(text, x, y, w, h, size=12, color=None, semibold=False, right=False):
         para = NSMutableParagraphStyle.alloc().init()
         para.setLineBreakMode_(NSLineBreakByTruncatingTail)
+        if right:
+            para.setAlignment_(NSTextAlignmentRight)
         weight = 0.3 if semibold else 0.0
         attrs = {
             NSFontAttributeName: NSFont.systemFontOfSize_weight_(size, weight),
@@ -1000,6 +1007,167 @@ if HAVE_GLYPHS:
             if self.on_select:
                 self.on_select(pick)
 
+    CONFIDENCE_ROWS = (
+        ("1.0", "100%  Exact match"),
+        ("0.9", "90%   Very close"),
+        ("0.8", "80%   Close"),
+        ("0.5", "50%   Partial"),
+        ("0.4", "40%   Loose"),
+        ("0.3", "30%   Broad"),
+    )
+
+    class NameCheckView(NSView):
+        """Native dashboard displaying Fontdata availability, trademark status, and score spectrum."""
+
+        def initWithFrame_(self, frame):
+            self = objc.super(NameCheckView, self).initWithFrame_(frame)
+            if self is None:
+                return None
+            self.query = ""
+            self.checking = False
+            self.error = None
+            self.result = None
+            self.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
+            return self
+
+        def isFlipped(self):
+            return True
+
+        @objc.python_method
+        def set_state(self, query, checking=False, result=None, error=None):
+            self.query = query or ""
+            self.checking = checking
+            self.result = result
+            self.error = error
+            self.setNeedsDisplay_(True)
+
+        @objc.python_method
+        def _card(self, x, y, w, h, border=None, fill=None, line_w=1.0):
+            path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(NSMakeRect(x, y, w, h), 8, 8)
+            (fill or NSColor.labelColor().colorWithAlphaComponent_(0.04)).setFill()
+            path.fill()
+            (border or NSColor.separatorColor()).setStroke()
+            path.setLineWidth_(line_w)
+            path.stroke()
+
+        def drawRect_(self, dirty):
+            NSColor.textBackgroundColor().setFill()
+            NSRectFill(dirty)
+            w = max(480.0, self.bounds().size.width)
+            inner_w = w - PAD * 2
+
+            if self.checking:
+                self._card(PAD, PAD, inner_w, 72)
+                _draw_text(tr("Checking '%s' on Fontdata…") % self.query, PAD + 16, PAD + 16, inner_w - 32, 20, 14, None, True)
+                _draw_text(tr("Querying MyFonts, Adobe Fonts, Google Fonts, historical catalogs, and USPTO trademarks."),
+                           PAD + 16, PAD + 40, inner_w - 32, 16, 11, NSColor.secondaryLabelColor())
+                return
+
+            if self.error:
+                self._card(PAD, PAD, inner_w, 78, border=NSColor.systemRedColor(),
+                           fill=NSColor.systemRedColor().colorWithAlphaComponent_(0.07), line_w=1.5)
+                _draw_text(tr("Could not reach namecheck.fontdata.com"), PAD + 16, PAD + 16, inner_w - 32, 20, 14,
+                           NSColor.systemRedColor(), True)
+                _draw_text(self.error, PAD + 16, PAD + 42, inner_w - 32, 18, 11, NSColor.secondaryLabelColor())
+                return
+
+            if not self.result:
+                self._card(PAD, PAD, inner_w, 78)
+                _draw_text(tr("Fontdata Name & Trademark Check"), PAD + 16, PAD + 16, inner_w - 32, 20, 14, None, True)
+                _draw_text(tr("Click Check to query '%s' on namecheck.fontdata.com.") % self.query,
+                           PAD + 16, PAD + 42, inner_w - 32, 18, 12, NSColor.secondaryLabelColor())
+                return
+
+            r = self.result
+            exact = r["exact"]
+            similar = r["similar"]
+            tm = r["trademark"]
+            if exact > 0 or tm:
+                tone = NSColor.systemRedColor()
+                headline = tr("Potential name conflict for '%s'") % r["query"]
+            elif similar > 0:
+                tone = NSColor.systemOrangeColor()
+                headline = tr("Similar typeface names found for '%s'") % r["query"]
+            else:
+                tone = NSColor.systemGreenColor()
+                headline = tr("No matches found for '%s'") % r["query"]
+
+            # 1. Status banner
+            self._card(PAD, PAD, inner_w, 60, border=tone, fill=tone.colorWithAlphaComponent_(0.09), line_w=1.5)
+            _draw_text(headline, PAD + 16, PAD + 12, inner_w - 32, 20, 14, tone, True)
+            _draw_text(tr("Source: namecheck.fontdata.com · Queried string: '%s'") % r["query"],
+                       PAD + 16, PAD + 34, inner_w - 32, 16, 11, NSColor.secondaryLabelColor())
+
+            # 2. Metric cards (Exact / Similar / USPTO Trademark)
+            card_y = PAD + 74
+            card_gap = 12.0
+            card_w = (inner_w - card_gap * 2) / 3.0
+            card_h = 74.0
+
+            # Exact
+            self._card(PAD, card_y, card_w, card_h)
+            _draw_text(tr("Exact matches (100%)"), PAD + 14, card_y + 12, card_w - 28, 16, 11, NSColor.secondaryLabelColor())
+            _draw_text(str(exact), PAD + 14, card_y + 32, card_w - 28, 30, 24,
+                       NSColor.systemRedColor() if exact else NSColor.labelColor(), True)
+
+            # Similar
+            x2 = PAD + card_w + card_gap
+            self._card(x2, card_y, card_w, card_h)
+            _draw_text(tr("Similar names (80–90%)"), x2 + 14, card_y + 12, card_w - 28, 16, 11, NSColor.secondaryLabelColor())
+            _draw_text(str(similar), x2 + 14, card_y + 32, card_w - 28, 30, 24,
+                       NSColor.systemOrangeColor() if similar else NSColor.labelColor(), True)
+
+            # USPTO Trademark
+            x3 = PAD + (card_w + card_gap) * 2
+            self._card(x3, card_y, card_w, card_h)
+            _draw_text(tr("USPTO trademark"), x3 + 14, card_y + 12, card_w - 28, 16, 11, NSColor.secondaryLabelColor())
+            _draw_text(str(tm) if tm else tr("None listed"), x3 + 14, card_y + 38, card_w - 28, 22, 13,
+                       NSColor.systemRedColor() if tm else NSColor.secondaryLabelColor(), bool(tm))
+
+            # 3. Confidence spectrum
+            spec_y = card_y + card_h + 14
+            spec_h = 198.0
+            self._card(PAD, spec_y, inner_w, spec_h)
+            _draw_text(tr("Match confidence breakdown"), PAD + 16, spec_y + 12, inner_w - 32, 16, 11,
+                       NSColor.secondaryLabelColor(), True)
+
+            conf = r.get("confidence") or {}
+            max_cnt = max([int(conf.get(k, 0) or 0) for k, _ in CONFIDENCE_ROWS] + [1])
+            bar_x = PAD + 160.0
+            count_w = 48.0
+            track_w = max(80.0, inner_w - 160.0 - count_w - 28.0)
+
+            for idx, (k, label) in enumerate(CONFIDENCE_ROWS):
+                ry = spec_y + 38.0 + idx * 25.0
+                cnt = int(conf.get(k, 0) or 0)
+                _draw_text(tr(label), PAD + 16, ry + 2, 138, 16, 11, NSColor.secondaryLabelColor())
+
+                track_rect = NSMakeRect(bar_x, ry + 5, track_w, 10)
+                track_path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(track_rect, 4, 4)
+                NSColor.labelColor().colorWithAlphaComponent_(0.08).setFill()
+                track_path.fill()
+
+                if cnt > 0:
+                    fill_w = max(8.0, track_w * (float(cnt) / float(max_cnt)))
+                    bar_rect = NSMakeRect(bar_x, ry + 5, fill_w, 10)
+                    bar_path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bar_rect, 4, 4)
+                    if k == "1.0":
+                        bar_color = NSColor.systemRedColor()
+                    elif k in ("0.9", "0.8"):
+                        bar_color = NSColor.systemOrangeColor()
+                    else:
+                        bar_color = NSColor.secondaryLabelColor()
+                    bar_color.setFill()
+                    bar_path.fill()
+
+                _draw_text(str(cnt), bar_x + track_w + 8, ry + 2, count_w, 16, 11,
+                           NSColor.labelColor() if cnt else NSColor.tertiaryLabelColor(), bool(cnt), right=True)
+
+            # 4. Legal & source disclaimer
+            foot_y = spec_y + spec_h + 12
+            _draw_text(tr("Sources: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. Absence in Fontdata does not guarantee legal trademark availability."),
+                       PAD, foot_y, inner_w, 28, 10, NSColor.tertiaryLabelColor())
+
     # --- language ---------------------------------------------------------------
 
     IT = {
@@ -1040,8 +1208,12 @@ if HAVE_GLYPHS:
         "Width in the family name, joined style names, the nine standard weights only.":
             "Larghezza nel nome della famiglia, stili uniti, solo i nove pesi standard.",
         "Name Check": "Verifica nome",
+        "Check": "Verifica",
+        "Open Fontdata": "Apri Fontdata",
+        "Set Family": "Imposta famiglia",
         "Checking '%s' on Fontdata…": "Controllo di «%s» su Fontdata…",
         "Fontdata check failed: %s": "Controllo Fontdata non riuscito: %s",
+        "Could not reach namecheck.fontdata.com": "Impossibile contattare namecheck.fontdata.com",
         "Name availability": "Disponibilità nome",
         "No matches on Fontdata (not legal clearance). Double-click to open.":
             "Nessuna corrispondenza su Fontdata (non è una verifica legale). Doppio clic per aprire.",
@@ -1049,6 +1221,40 @@ if HAVE_GLYPHS:
         "USPTO trademark: %s": "Marchio USPTO: %s",
         "Double-click to open.": "Doppio clic per aprire.",
         "Fontdata (%s): %s": "Fontdata (%s): %s",
+        "Fontdata: not checked": "Fontdata: non verificato",
+        "Fontdata: checking…": "Fontdata: verifica…",
+        "Fontdata: check failed": "Fontdata: errore",
+        "Fontdata: no matches": "Fontdata: nessuna corrispondenza",
+        "Fontdata: %d exact": "Fontdata: %d esatti",
+        "Fontdata: %d similar": "Fontdata: %d simili",
+        "Fontdata: USPTO trademark": "Fontdata: marchio USPTO",
+        "Trademark": "Marchio",
+        "Font family name…": "Nome famiglia font…",
+        "Fontdata Name & Trademark Check": "Verifica nome e marchio su Fontdata",
+        "Click Check to query '%s' on namecheck.fontdata.com.":
+            "Clicca Verifica per controllare «%s» su namecheck.fontdata.com.",
+        "Querying MyFonts, Adobe Fonts, Google Fonts, historical catalogs, and USPTO trademarks.":
+            "Interrogazione di MyFonts, Adobe Fonts, Google Fonts, cataloghi storici e marchi USPTO.",
+        "Potential name conflict for '%s'": "Possibile conflitto per «%s»",
+        "Similar typeface names found for '%s'": "Nomi simili trovati per «%s»",
+        "No matches found for '%s'": "Nessuna corrispondenza per «%s»",
+        "Source: namecheck.fontdata.com · Queried string: '%s'":
+            "Fonte: namecheck.fontdata.com · Ricerca: «%s»",
+        "Exact matches (100%)": "Corrispondenze esatte (100%)",
+        "Similar names (80–90%)": "Nomi simili (80–90%)",
+        "USPTO trademark": "Marchio USPTO",
+        "None listed": "Nessuno registrato",
+        "Match confidence breakdown": "Distribuzione corrispondenze",
+        "100%  Exact match": "100%  Esatta",
+        "90%   Very close": "90%   Molto simile",
+        "80%   Close": "80%   Simile",
+        "50%   Partial": "50%   Parziale",
+        "40%   Loose": "40%   Larga",
+        "30%   Broad": "30%   Ampia",
+        "Sources: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. Absence in Fontdata does not guarantee legal trademark availability.":
+            "Fonti: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. L'assenza su Fontdata non garantisce la disponibilità legale del marchio.",
+        "Family name updated to '%s'. Click Apply to Font to write parameters.":
+            "Nome famiglia aggiornato a «%s». Clicca Applica al font per salvare i parametri.",
     }
 
     def _language():
@@ -1120,8 +1326,9 @@ if HAVE_GLYPHS:
             self.selected = None
             self._rows = []
             self._check_urls = []
-            self._namecheck_family = None
-            self._namecheck_result = None
+            self._namecheck_cache = {}
+            self._namecheck_errors = {}
+            self._namecheck_inflight = set()
             self._is_closed = False
             self._busy = False
             self.on_close = on_close
@@ -1130,19 +1337,19 @@ if HAVE_GLYPHS:
                                     autosaveName="com.unio.TransTypeStyleLinker.window")
             w = self.w
 
-            w.family = vanilla.TextBox((PAD, 14, -260, 26), "")
+            w.family = vanilla.TextBox((PAD, 14, -320, 26), "")
             w.family.getNSTextField().setFont_(NSFont.boldSystemFontOfSize_(18))
-            w.summary = vanilla.TextBox((PAD, 42, -260, 16), "", sizeStyle="small")
+            w.summary = vanilla.TextBox((PAD, 42, -330, 16), "", sizeStyle="small")
             w.summary.getNSTextField().setTextColor_(NSColor.secondaryLabelColor())
-            w.verdict = vanilla.TextBox((-260, 20, -PAD, 18), "", alignment="right")
+            w.verdict = vanilla.TextBox((-320, 16, -PAD, 18), "", alignment="right")
+            w.nc_status = vanilla.TextBox((-320, 42, -PAD, 16), "", sizeStyle="small", alignment="right")
 
             view = get_default(DEFAULTS_VIEW)
-            view = view if view in (0, 1, 2, 3) else 0
-            w.mode = vanilla.SegmentedButton((PAD, 72, 340, 24),
-                                             [dict(title=tr(t)) for t in ("Grid", "Table", "Changes", "Checks")],
+            view = view if view in (0, 1, 2, 3, 4) else 0
+            w.mode = vanilla.SegmentedButton((PAD, 72, 460, 24),
+                                             [dict(title=tr(t)) for t in ("Grid", "Table", "Changes", "Checks", "Name Check")],
                                              callback=self._mode_changed)
             w.mode.set(view)
-            w.namecheck = vanilla.Button((-384, 72, 142, 24), tr("Name Check"), callback=self._check_name)
             w.preset = vanilla.PopUpButton((-230, 72, -PAD, 24), [tr(p.title) for p in PRESETS],
                                            callback=self._preset_changed)
             w.preset.set(PRESETS.index(self.preset))
@@ -1185,6 +1392,17 @@ if HAVE_GLYPHS:
             w.checks = vanilla.List((PAD, 108, -PAD, -76), [], columnDescriptions=check_columns,
                                     doubleClickCallback=self._check_double_clicked, drawFocusRing=False)
 
+            w.nc_box = vanilla.Group((PAD, 108, -PAD, -76))
+            w.nc_box.input = vanilla.EditText((0, 0, -390, 24), text=self.engine.family,
+                                              placeholder=tr("Font family name…"), callback=self._nc_input_changed)
+            w.nc_box.check = vanilla.Button((-380, 0, 110, 24), tr("Check"), callback=self._nc_check_clicked)
+            w.nc_box.open_web = vanilla.Button((-260, 0, 130, 24), tr("Open Fontdata"), callback=self._nc_open_clicked)
+            w.nc_box.use_name = vanilla.Button((-120, 0, 120, 24), tr("Set Family"), callback=self._nc_use_clicked)
+            self.nc_view = NameCheckView.alloc().initWithFrame_(NSMakeRect(0, 0, 880, 440))
+            w.nc_box.scroll = vanilla.ScrollView((0, 34, 0, 0), self.nc_view, hasHorizontalScroller=False,
+                                                 autohidesScrollers=True)
+            w.nc_box.scroll.getNSScrollView().setBackgroundColor_(NSColor.textBackgroundColor())
+
             w.rule = vanilla.HorizontalLine((PAD, -66, -PAD, 1))
             w.sel_label = vanilla.TextBox((PAD, -52, 210, 18), "", sizeStyle="small")
             w.sel_label.getNSTextField().setTextColor_(NSColor.secondaryLabelColor())
@@ -1203,6 +1421,8 @@ if HAVE_GLYPHS:
             self.refresh()
             w.status.set(tr(self.preset.note))
             w.open()
+            if view == 4:
+                self._maybe_autocheck_name()
 
         # --- state -----------------------------------------------------------
 
@@ -1260,8 +1480,9 @@ if HAVE_GLYPHS:
                     items = [dict(mark=MARKS[None], check=tr("All checks"), style="", detail=tr("Nothing to fix."))]
                     self._check_urls = [None]
 
-                if self._namecheck_result and self._namecheck_family == e.family:
-                    nc = self._namecheck_result
+                fam_key = e.family.lower()
+                nc = self._namecheck_cache.get(fam_key)
+                if nc:
                     has_hits = bool(nc["exact"] or nc["similar"] or nc["trademark"])
                     items.append(dict(
                         mark=MARKS["warning" if has_hits else None],
@@ -1274,6 +1495,7 @@ if HAVE_GLYPHS:
                 self.w.checks.set(items)
 
                 self.w.revert.enable(self.undo is not None)
+                self._sync_namecheck_ui()
                 self._update_selection_ui()
             finally:
                 self._busy = False
@@ -1305,6 +1527,7 @@ if HAVE_GLYPHS:
             self.w.table.show(index == 1)
             self.w.changes.show(index == 2)
             self.w.checks.show(index == 3)
+            self.w.nc_box.show(index == 4)
 
         def _rebuild(self, trust_existing=True):
             self.engine = Engine(self.font, self.preset, trust_existing=trust_existing)
@@ -1317,6 +1540,8 @@ if HAVE_GLYPHS:
             index = sender.get()
             self._show_view(index)
             Glyphs.defaults[DEFAULTS_VIEW] = index
+            if index == 4:
+                self._maybe_autocheck_name()
 
         @guarded
         def _preset_changed(self, sender):
@@ -1383,32 +1608,109 @@ if HAVE_GLYPHS:
             else:
                 NSOperationQueue.mainQueue().addOperationWithBlock_(fn)
 
-        @guarded
-        def _check_name(self, sender):
-            family = self.engine.family
-            self.w.namecheck.enable(False)
-            self.w.status.set(tr("Checking '%s' on Fontdata…") % family)
+        def _sync_namecheck_ui(self):
+            fam = self.engine.family
+            fam_key = fam.lower()
+            if fam_key in self._namecheck_inflight:
+                nc_text, nc_color = tr("Fontdata: checking…"), NSColor.secondaryLabelColor()
+            elif fam_key in self._namecheck_cache:
+                nc = self._namecheck_cache[fam_key]
+                if nc["exact"] > 0:
+                    nc_text = tr("Fontdata: %d exact") % nc["exact"]
+                    if nc["trademark"]:
+                        nc_text += " · " + tr("Trademark")
+                    nc_color = NSColor.systemRedColor()
+                elif nc["trademark"]:
+                    nc_text, nc_color = tr("Fontdata: USPTO trademark"), NSColor.systemRedColor()
+                elif nc["similar"] > 0:
+                    nc_text, nc_color = tr("Fontdata: %d similar") % nc["similar"], NSColor.systemOrangeColor()
+                else:
+                    nc_text, nc_color = tr("Fontdata: no matches"), NSColor.systemGreenColor()
+            elif fam_key in self._namecheck_errors:
+                nc_text, nc_color = tr("Fontdata: check failed"), NSColor.systemRedColor()
+            else:
+                nc_text, nc_color = tr("Fontdata: not checked"), NSColor.tertiaryLabelColor()
+            self.w.nc_status.set(nc_text)
+            self.w.nc_status.getNSTextField().setTextColor_(nc_color)
+
+            query = (self.w.nc_box.input.get() or "").strip()
+            q_key = query.lower()
+            checking = q_key in self._namecheck_inflight
+            self.w.nc_box.check.enable(bool(query) and not checking)
+            self.w.nc_box.open_web.enable(bool(query))
+            self.w.nc_box.use_name.enable(bool(query) and query != fam)
+            self.nc_view.set_state(
+                query,
+                checking=checking,
+                result=self._namecheck_cache.get(q_key),
+                error=self._namecheck_errors.get(q_key),
+            )
+
+        def _maybe_autocheck_name(self):
+            query = (self.w.nc_box.input.get() or "").strip() or self.engine.family
+            q_key = query.lower()
+            if q_key and q_key not in self._namecheck_cache and q_key not in self._namecheck_inflight:
+                self._start_namecheck(query)
+
+        def _start_namecheck(self, query):
+            q_key = query.lower()
+            if q_key in self._namecheck_inflight:
+                return
+            self._namecheck_inflight.add(q_key)
+            self._namecheck_errors.pop(q_key, None)
+            self._sync_namecheck_ui()
+            self.w.status.set(tr("Checking '%s' on Fontdata…") % query)
 
             def worker():
                 result, error = None, None
                 try:
-                    result = check_fontdata_name(family)
+                    result = check_fontdata_name(query)
                 except Exception as exc:
                     error = str(exc)
-                self._dispatch_main(lambda: self._namecheck_finished(family, result, error))
+                self._dispatch_main(lambda: self._namecheck_finished(query, result, error))
 
             threading.Thread(target=worker, daemon=True).start()
 
         @guarded
-        def _namecheck_finished(self, family, result, error):
+        def _nc_input_changed(self, sender):
+            self._sync_namecheck_ui()
+
+        @guarded
+        def _nc_check_clicked(self, sender):
+            query = (self.w.nc_box.input.get() or "").strip()
+            if query:
+                self._namecheck_cache.pop(query.lower(), None)
+                self._start_namecheck(query)
+
+        @guarded
+        def _nc_open_clicked(self, sender):
+            query = (self.w.nc_box.input.get() or "").strip()
+            if not query:
+                return
+            url = FONTDATA_WEB_URL + "?" + urllib.parse.urlencode({"q": query})
+            NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(url))
+
+        @guarded
+        def _nc_use_clicked(self, sender):
+            query = (self.w.nc_box.input.get() or "").strip()
+            if not query or query == self.engine.family:
+                return
+            self.font.familyName = query
+            self._rebuild(trust_existing=False)
+            self.w.status.set(tr("Family name updated to '%s'. Click Apply to Font to write parameters.") % query)
+
+        @guarded
+        def _namecheck_finished(self, query, result, error):
             if self._is_closed:
                 return
-            self.w.namecheck.enable(True)
+            q_key = query.lower()
+            self._namecheck_inflight.discard(q_key)
             if error is not None:
+                self._namecheck_errors[q_key] = error
+                self._sync_namecheck_ui()
                 self.w.status.set(tr("Fontdata check failed: %s") % error)
                 return
-            self._namecheck_family = family
-            self._namecheck_result = result
+            self._namecheck_cache[q_key] = result
             self.refresh()
             self.w.status.set(tr("Fontdata (%s): %s") % (result["query"], self._format_namecheck_detail(result)))
 
