@@ -288,30 +288,54 @@ class TestEngineV3(unittest.TestCase):
         self.assertEqual(engine.skipped, 1)
 
     def test_fontdata_namecheck_parses_matches_and_trademark(self):
-        payload = {
+        api_payload = {
             "data": {
-                "query": "Helvetica Neue",
+                "query": "Helvetica",
                 "confidence": {"1.0": 9, "0.9": 12, "0.8": 46, "0.5": 98},
                 "trademark": "MONOTYPE IMAGING INC.",
             }
         }
-        fake_resp = io.BytesIO(json.dumps(payload).encode("utf-8"))
-        fake_resp.__enter__ = lambda s: s
-        fake_resp.__exit__ = lambda s, *a: False
+        html_doc = """
+        <div class="row"><div class="col-lg-12 text-left">
+        <h2 class="pt-5">Results for »Helvetica«</h2>
+        <h3 class="pt-5">Trademark</h3>
+        <p>»Helvetica« had been registered as trademark by MONOTYPE IMAGING INC. on Aug. 03, 1982, serial no. 73301498.</p>
+        <p>Myfonts.com lists »<a href="https://www.myfonts.com/fonts/linotype/helvetica/">Helvetica®</a>«<br/>
+        <span class="text-muted">designed by Matthew Carter published by Linotype</span></p>
+        <h3 class="pt-5 pb-2">Similar typeface names</h3>
+        <p>Helvetica, Helvetia, Helvetic</p>
+        <h3 class="pt-5 pb-2">Partial matches <span class="text-muted">49 total</span></h3>
+        <p>Fonts.com lists »<a href="https://www.fonts.com/helvetica-neue">Helvetica Neue</a>«<br/>
+        <span class="text-muted">published by Linotype</span></p>
+        <h3 class="pt-5 pb-2">Behance projects <span class="text-muted">20 total</span></h3>
+        <p>Behance lists »Fake Behance Project«</p>
+        </div></div>
+        """
 
-        with mock.patch("urllib.request.urlopen", return_value=fake_resp) as mocked:
-            res = tsl.check_fontdata_name("Helvetica Neue")
+        def fake_urlopen(req, timeout=6.0, context=None):
+            body = json.dumps(api_payload) if "/api/" in req.full_url else html_doc
+            resp = io.BytesIO(body.encode("utf-8"))
+            resp.__enter__ = lambda s: s
+            resp.__exit__ = lambda s, *a: False
+            return resp
 
-        req = mocked.call_args[0][0]
-        self.assertEqual(req.full_url, "https://namecheck.fontdata.com/api/?q=Helvetica+Neue")
-        self.assertEqual(res["exact"], 9)
-        self.assertEqual(res["similar"], 58)
-        self.assertEqual(res["confidence"]["1.0"], 9)
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen) as mocked:
+            res = tsl.check_fontdata_name("Helvetica")
+
+        self.assertEqual(mocked.call_args_list[0][0][0].full_url, "https://namecheck.fontdata.com/api/?q=Helvetica")
+        self.assertEqual(res["exact"], 1)
+        self.assertEqual(res["similar"], 2)  # 'Helvetica' deduped from Similar since Exact exists
+        self.assertEqual(res["partial"], 49)
         self.assertEqual(res["confidence"]["0.9"], 12)
-        self.assertEqual(res["confidence"]["0.5"], 98)
-        self.assertEqual(res["confidence"]["0.3"], 0)
         self.assertEqual(res["trademark"], "MONOTYPE IMAGING INC.")
-        self.assertEqual(res["url"], "https://namecheck.fontdata.com/?q=Helvetica+Neue")
+        self.assertIn("73301498", res["trademark_detail"])
+        names = [(m["kind"], m["name"], m["source"]) for m in res["matches"]]
+        self.assertIn(("Trademark", "Helvetica", "USPTO"), names)
+        self.assertIn(("Exact", "Helvetica®", "Myfonts.com"), names)
+        self.assertIn(("Similar", "Helvetia", "Fontdata"), names)
+        self.assertIn(("Partial", "Helvetica Neue", "Fonts.com"), names)
+        self.assertFalse(any(m["name"] == "Fake Behance Project" for m in res["matches"]))
+        self.assertEqual(res["url"], "https://namecheck.fontdata.com/?q=Helvetica")
 
     def test_fontdata_namecheck_unused_and_validation(self):
         payload = {

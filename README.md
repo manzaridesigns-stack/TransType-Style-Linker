@@ -30,7 +30,7 @@ Configuring multi-weight, multi-width, and variable font families manually often
   - `Table`: Editable `weightClass`, `widthClass`, and `Windows family` inspector.
   - `Changes`: Exact diff (`Current → New`) preview before clicking **Apply to Font**.
   - `Checks`: Real-time validation audit covering Name IDs `1, 2, 3, 4, 6, 16, 17`, RIBBI collisions, and variable font setup.
-  - `Name Check`: Native Fontdata dashboard (`namecheck.fontdata.com`) queried on demand to check exact/similar typeface matches, USPTO trademark records, and full confidence breakdown (`30%–100%`). Test alternative family names directly, open the full web report in your browser, or click **Set Family** to apply a clean name and recompute all instances. *(Advisory only — absence from Fontdata is not legal clearance.)*
+  - `Name Check`: Queries `namecheck.fontdata.com` on demand to display a compact summary (Exact / Similar / Partial counts + USPTO trademark status) and a scrollable table listing every matching font name, source, and designer/foundry. Test alternative family names directly, double-click any match to open its source or Fontdata entry, or click **Set Family** to apply a clean name and recompute all instances. *(Advisory only — absence from Fontdata is not legal clearance.)*
 - **Safe Apply, Verify & Revert**: Captures a full snapshot prior to writing, re-reads the font afterwards to verify zero mismatches, and supports one-click **Revert**.
 - **Bilingual UI**: Automatically displays in English or Italian based on macOS system language.
 

@@ -17,6 +17,7 @@ Layout of this file
 """
 
 import functools
+import html
 import json
 import re
 import ssl
@@ -33,8 +34,7 @@ try:
     from AppKit import (
         NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
         NSLineBreakByTruncatingTail, NSMenuItem, NSMutableParagraphStyle,
-        NSParagraphStyleAttributeName, NSRectFill, NSTextAlignmentRight, NSView,
-        NSViewHeightSizable, NSViewWidthSizable, NSWorkspace,
+        NSParagraphStyleAttributeName, NSRectFill, NSView, NSViewWidthSizable, NSWorkspace,
     )
     from Foundation import NSLocale, NSMakeRect, NSOperationQueue, NSString, NSURL
     from GlyphsApp import GSCustomParameter, Glyphs, WINDOW_MENU
@@ -842,35 +842,176 @@ def _ssl_context():
         return ssl.create_default_context()
 
 
+def _parse_fontdata_html(raw_html, base_query=""):
+    """Extract named Exact, Similar, Partial, and USPTO Trademark entries from Fontdata HTML."""
+    m = re.search(r"<h2[^>]*>\s*Results for[^<]*</h2>(.*?)</div>\s*</div>", raw_html, re.S | re.I)
+    if not m:
+        return {"trademark_detail": "", "matches": [], "partial_total": 0}
+    block = re.sub(r"<p class=\"lead[^\"]*\">.*$", "", m.group(1), flags=re.S | re.I)
+    parts = re.split(r"<h3[^>]*>(.*?)</h3>", block, flags=re.S | re.I)
+
+    sections = [("exact", parts[0])]
+    partial_total = 0
+    for i in range(1, len(parts), 2):
+        hdr = re.sub(r"<[^>]+>", " ", parts[i]).strip().lower()
+        body = parts[i + 1] if i + 1 < len(parts) else ""
+        if "united states patent and trademark" in hdr:
+            sections.append(("uspto", body))
+        elif "trademark" in hdr:
+            sections.append(("trademark", body))
+        elif "similar" in hdr:
+            sections.append(("similar", body))
+        elif "partial" in hdr:
+            tot_m = re.search(r"(\d+)\s+total", hdr)
+            if tot_m:
+                partial_total = int(tot_m.group(1))
+            sections.append(("partial", body))
+
+    def clean_text(s):
+        return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
+
+    trademark_detail = ""
+    raw_exact, raw_similar, raw_partial, raw_tm = [], [], [], []
+    seen_tm = set()
+
+    for kind, body in sections:
+        if kind == "trademark":
+            for pm in re.finditer(r"<p[^>]*>(.*?)</p>", body, re.S | re.I):
+                txt = clean_text(pm.group(1))
+                if "registered as trademark" in txt.lower():
+                    trademark_detail = trademark_detail or txt
+                    if txt not in seen_tm:
+                        seen_tm.add(txt)
+                        raw_tm.append({
+                            "kind": "Trademark",
+                            "name": base_query,
+                            "source": "USPTO",
+                            "detail": txt,
+                            "url": FONTDATA_WEB_URL + "?" + urllib.parse.urlencode({"q": base_query}),
+                        })
+            body = re.sub(r"<p[^>]*>[^<]*registered as trademark.*?</p>", "", body, flags=re.S | re.I)
+            kind = "exact"
+
+        if kind == "uspto":
+            for pm in re.finditer(r"<p[^>]*>(.*?)</p>", body, re.S | re.I):
+                txt = clean_text(pm.group(1))
+                if txt and txt not in seen_tm:
+                    seen_tm.add(txt)
+                    raw_tm.append({
+                        "kind": "Trademark",
+                        "name": base_query,
+                        "source": "USPTO",
+                        "detail": txt,
+                        "url": FONTDATA_WEB_URL + "?" + urllib.parse.urlencode({"q": base_query}),
+                    })
+            continue
+
+        if kind == "similar":
+            for pm in re.finditer(r"<p[^>]*>(.*?)</p>", body, re.S | re.I):
+                for nm in clean_text(pm.group(1)).split(","):
+                    nm = nm.strip()
+                    if nm:
+                        raw_similar.append({
+                            "kind": "Similar",
+                            "name": nm,
+                            "source": "Fontdata",
+                            "detail": "Similar typeface name",
+                            "url": FONTDATA_WEB_URL + "?" + urllib.parse.urlencode({"q": nm}),
+                        })
+            continue
+
+        if kind in ("exact", "partial"):
+            target = raw_exact if kind == "exact" else raw_partial
+            label = "Exact" if kind == "exact" else "Partial"
+            for pm in re.finditer(r"<p[^>]*>(.*?)</p>", body, re.S | re.I):
+                p_html = pm.group(1)
+                if "»" not in p_html or "«" not in p_html:
+                    continue
+                p_clean = re.sub(r"<a[^>]*class=\"flag-link[^\"]*\"[^>]*>.*?</a>", "", p_html, flags=re.S | re.I)
+                det_m = re.search(r"<span[^>]*class=\"text-muted\"[^>]*>(.*?)</span>", p_clean, re.S | re.I)
+                detail = clean_text(det_m.group(1)) if det_m else ""
+                head_html = p_clean[:det_m.start()] if det_m else p_clean
+                link_m = re.search(r"»\s*<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>\s*«", head_html, re.S | re.I)
+                if link_m:
+                    url = html.unescape(link_m.group(1))
+                    name = clean_text(link_m.group(2))
+                else:
+                    nm_m = re.search(r"»(.*?)«", head_html, re.S | re.I)
+                    name = clean_text(nm_m.group(1)) if nm_m else ""
+                    url = FONTDATA_WEB_URL + "?" + urllib.parse.urlencode({"q": name or base_query})
+                src = clean_text(re.sub(r"».*?«", "", head_html, flags=re.S))
+                src = re.sub(r"\s+(lists|mentions|entitled)$", "", src, flags=re.I).strip()
+                src = re.sub(r"\s*\(legacy, now part of Monotype\)", "", src, flags=re.I).strip()
+                if re.match(r"^A free font", src, re.I):
+                    src = "Free font"
+                elif re.match(r"^The Encyclopaedia", src, re.I):
+                    src = "Encyclopaedia of Type Faces"
+                target.append({
+                    "kind": label,
+                    "name": name,
+                    "source": src or "Fontdata",
+                    "detail": detail or "—",
+                    "url": url,
+                })
+
+    if raw_exact:
+        raw_similar = [r for r in raw_similar if r["name"].lower() != base_query.lower()]
+
+    matches = raw_tm + raw_exact + raw_similar + raw_partial
+    return {
+        "trademark_detail": trademark_detail,
+        "matches": matches,
+        "exact_rows": len(raw_exact),
+        "similar_rows": len(raw_similar),
+        "partial_rows": partial_total or len(raw_partial),
+    }
+
+
 def check_fontdata_name(family_name, timeout=6.0):
-    """Query the public namecheck.fontdata.com API for typeface and USPTO trademark matches."""
+    """Query namecheck.fontdata.com API + search results for matching names and USPTO trademarks."""
     query = (family_name or "").strip()
     if not query:
         raise ValueError("Empty family name.")
     qs = urllib.parse.urlencode({"q": query})
-    req = urllib.request.Request(
-        FONTDATA_API_URL + "?" + qs,
-        headers={"User-Agent": FONTDATA_USER_AGENT, "Accept": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+    ctx = _ssl_context()
+    headers = {"User-Agent": FONTDATA_USER_AGENT, "Accept": "application/json"}
+    req = urllib.request.Request(FONTDATA_API_URL + "?" + qs, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     if isinstance(payload, dict) and payload.get("error"):
         msg = payload["error"].get("message") if isinstance(payload["error"], dict) else str(payload["error"])
         raise RuntimeError(msg or "Fontdata API error")
+
     data = payload.get("data") or {}
     conf_raw = data.get("confidence") or {}
-    confidence = {}
-    for k in ("1.0", "0.9", "0.8", "0.5", "0.4", "0.3"):
-        confidence[k] = int(conf_raw.get(k, 0) or 0)
-    exact = confidence["1.0"]
-    similar = confidence["0.9"] + confidence["0.8"]
+    confidence = dict((k, int(conf_raw.get(k, 0) or 0)) for k in ("1.0", "0.9", "0.8", "0.5", "0.4", "0.3"))
+    api_exact = confidence["1.0"]
+    api_similar = confidence["0.9"] + confidence["0.8"]
     trademark = data.get("trademark") or False
+
+    parsed = {"trademark_detail": "", "matches": [], "exact_rows": 0, "similar_rows": 0, "partial_rows": 0}
+    try:
+        web_req = urllib.request.Request(
+            FONTDATA_WEB_URL + "?" + qs,
+            headers={"User-Agent": FONTDATA_USER_AGENT, "Accept": "text/html"},
+        )
+        with urllib.request.urlopen(web_req, timeout=timeout, context=ctx) as web_resp:
+            parsed = _parse_fontdata_html(web_resp.read().decode("utf-8", errors="replace"), query)
+    except Exception:
+        pass
+
+    exact = parsed["exact_rows"] if parsed["matches"] else api_exact
+    similar = parsed["similar_rows"] if parsed["matches"] else api_similar
+    partial = parsed["partial_rows"]
     return {
         "query": data.get("query") or query,
         "exact": exact,
         "similar": similar,
+        "partial": partial,
         "confidence": confidence,
         "trademark": trademark,
+        "trademark_detail": parsed["trademark_detail"],
+        "matches": parsed["matches"],
         "url": FONTDATA_WEB_URL + "?" + qs,
     }
 
@@ -893,11 +1034,9 @@ if HAVE_GLYPHS:
             return NSColor.controlAccentColor()
         return NSColor.selectedControlColor()
 
-    def _draw_text(text, x, y, w, h, size=12, color=None, semibold=False, right=False):
+    def _draw_text(text, x, y, w, h, size=12, color=None, semibold=False):
         para = NSMutableParagraphStyle.alloc().init()
         para.setLineBreakMode_(NSLineBreakByTruncatingTail)
-        if right:
-            para.setAlignment_(NSTextAlignmentRight)
         weight = 0.3 if semibold else 0.0
         attrs = {
             NSFontAttributeName: NSFont.systemFontOfSize_weight_(size, weight),
@@ -1007,167 +1146,6 @@ if HAVE_GLYPHS:
             if self.on_select:
                 self.on_select(pick)
 
-    CONFIDENCE_ROWS = (
-        ("1.0", "100%  Exact match"),
-        ("0.9", "90%   Very close"),
-        ("0.8", "80%   Close"),
-        ("0.5", "50%   Partial"),
-        ("0.4", "40%   Loose"),
-        ("0.3", "30%   Broad"),
-    )
-
-    class NameCheckView(NSView):
-        """Native dashboard displaying Fontdata availability, trademark status, and score spectrum."""
-
-        def initWithFrame_(self, frame):
-            self = objc.super(NameCheckView, self).initWithFrame_(frame)
-            if self is None:
-                return None
-            self.query = ""
-            self.checking = False
-            self.error = None
-            self.result = None
-            self.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            return self
-
-        def isFlipped(self):
-            return True
-
-        @objc.python_method
-        def set_state(self, query, checking=False, result=None, error=None):
-            self.query = query or ""
-            self.checking = checking
-            self.result = result
-            self.error = error
-            self.setNeedsDisplay_(True)
-
-        @objc.python_method
-        def _card(self, x, y, w, h, border=None, fill=None, line_w=1.0):
-            path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(NSMakeRect(x, y, w, h), 8, 8)
-            (fill or NSColor.labelColor().colorWithAlphaComponent_(0.04)).setFill()
-            path.fill()
-            (border or NSColor.separatorColor()).setStroke()
-            path.setLineWidth_(line_w)
-            path.stroke()
-
-        def drawRect_(self, dirty):
-            NSColor.textBackgroundColor().setFill()
-            NSRectFill(dirty)
-            w = max(480.0, self.bounds().size.width)
-            inner_w = w - PAD * 2
-
-            if self.checking:
-                self._card(PAD, PAD, inner_w, 72)
-                _draw_text(tr("Checking '%s' on Fontdata…") % self.query, PAD + 16, PAD + 16, inner_w - 32, 20, 14, None, True)
-                _draw_text(tr("Querying MyFonts, Adobe Fonts, Google Fonts, historical catalogs, and USPTO trademarks."),
-                           PAD + 16, PAD + 40, inner_w - 32, 16, 11, NSColor.secondaryLabelColor())
-                return
-
-            if self.error:
-                self._card(PAD, PAD, inner_w, 78, border=NSColor.systemRedColor(),
-                           fill=NSColor.systemRedColor().colorWithAlphaComponent_(0.07), line_w=1.5)
-                _draw_text(tr("Could not reach namecheck.fontdata.com"), PAD + 16, PAD + 16, inner_w - 32, 20, 14,
-                           NSColor.systemRedColor(), True)
-                _draw_text(self.error, PAD + 16, PAD + 42, inner_w - 32, 18, 11, NSColor.secondaryLabelColor())
-                return
-
-            if not self.result:
-                self._card(PAD, PAD, inner_w, 78)
-                _draw_text(tr("Fontdata Name & Trademark Check"), PAD + 16, PAD + 16, inner_w - 32, 20, 14, None, True)
-                _draw_text(tr("Click Check to query '%s' on namecheck.fontdata.com.") % self.query,
-                           PAD + 16, PAD + 42, inner_w - 32, 18, 12, NSColor.secondaryLabelColor())
-                return
-
-            r = self.result
-            exact = r["exact"]
-            similar = r["similar"]
-            tm = r["trademark"]
-            if exact > 0 or tm:
-                tone = NSColor.systemRedColor()
-                headline = tr("Potential name conflict for '%s'") % r["query"]
-            elif similar > 0:
-                tone = NSColor.systemOrangeColor()
-                headline = tr("Similar typeface names found for '%s'") % r["query"]
-            else:
-                tone = NSColor.systemGreenColor()
-                headline = tr("No matches found for '%s'") % r["query"]
-
-            # 1. Status banner
-            self._card(PAD, PAD, inner_w, 60, border=tone, fill=tone.colorWithAlphaComponent_(0.09), line_w=1.5)
-            _draw_text(headline, PAD + 16, PAD + 12, inner_w - 32, 20, 14, tone, True)
-            _draw_text(tr("Source: namecheck.fontdata.com · Queried string: '%s'") % r["query"],
-                       PAD + 16, PAD + 34, inner_w - 32, 16, 11, NSColor.secondaryLabelColor())
-
-            # 2. Metric cards (Exact / Similar / USPTO Trademark)
-            card_y = PAD + 74
-            card_gap = 12.0
-            card_w = (inner_w - card_gap * 2) / 3.0
-            card_h = 74.0
-
-            # Exact
-            self._card(PAD, card_y, card_w, card_h)
-            _draw_text(tr("Exact matches (100%)"), PAD + 14, card_y + 12, card_w - 28, 16, 11, NSColor.secondaryLabelColor())
-            _draw_text(str(exact), PAD + 14, card_y + 32, card_w - 28, 30, 24,
-                       NSColor.systemRedColor() if exact else NSColor.labelColor(), True)
-
-            # Similar
-            x2 = PAD + card_w + card_gap
-            self._card(x2, card_y, card_w, card_h)
-            _draw_text(tr("Similar names (80–90%)"), x2 + 14, card_y + 12, card_w - 28, 16, 11, NSColor.secondaryLabelColor())
-            _draw_text(str(similar), x2 + 14, card_y + 32, card_w - 28, 30, 24,
-                       NSColor.systemOrangeColor() if similar else NSColor.labelColor(), True)
-
-            # USPTO Trademark
-            x3 = PAD + (card_w + card_gap) * 2
-            self._card(x3, card_y, card_w, card_h)
-            _draw_text(tr("USPTO trademark"), x3 + 14, card_y + 12, card_w - 28, 16, 11, NSColor.secondaryLabelColor())
-            _draw_text(str(tm) if tm else tr("None listed"), x3 + 14, card_y + 38, card_w - 28, 22, 13,
-                       NSColor.systemRedColor() if tm else NSColor.secondaryLabelColor(), bool(tm))
-
-            # 3. Confidence spectrum
-            spec_y = card_y + card_h + 14
-            spec_h = 198.0
-            self._card(PAD, spec_y, inner_w, spec_h)
-            _draw_text(tr("Match confidence breakdown"), PAD + 16, spec_y + 12, inner_w - 32, 16, 11,
-                       NSColor.secondaryLabelColor(), True)
-
-            conf = r.get("confidence") or {}
-            max_cnt = max([int(conf.get(k, 0) or 0) for k, _ in CONFIDENCE_ROWS] + [1])
-            bar_x = PAD + 160.0
-            count_w = 48.0
-            track_w = max(80.0, inner_w - 160.0 - count_w - 28.0)
-
-            for idx, (k, label) in enumerate(CONFIDENCE_ROWS):
-                ry = spec_y + 38.0 + idx * 25.0
-                cnt = int(conf.get(k, 0) or 0)
-                _draw_text(tr(label), PAD + 16, ry + 2, 138, 16, 11, NSColor.secondaryLabelColor())
-
-                track_rect = NSMakeRect(bar_x, ry + 5, track_w, 10)
-                track_path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(track_rect, 4, 4)
-                NSColor.labelColor().colorWithAlphaComponent_(0.08).setFill()
-                track_path.fill()
-
-                if cnt > 0:
-                    fill_w = max(8.0, track_w * (float(cnt) / float(max_cnt)))
-                    bar_rect = NSMakeRect(bar_x, ry + 5, fill_w, 10)
-                    bar_path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(bar_rect, 4, 4)
-                    if k == "1.0":
-                        bar_color = NSColor.systemRedColor()
-                    elif k in ("0.9", "0.8"):
-                        bar_color = NSColor.systemOrangeColor()
-                    else:
-                        bar_color = NSColor.secondaryLabelColor()
-                    bar_color.setFill()
-                    bar_path.fill()
-
-                _draw_text(str(cnt), bar_x + track_w + 8, ry + 2, count_w, 16, 11,
-                           NSColor.labelColor() if cnt else NSColor.tertiaryLabelColor(), bool(cnt), right=True)
-
-            # 4. Legal & source disclaimer
-            foot_y = spec_y + spec_h + 12
-            _draw_text(tr("Sources: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. Absence in Fontdata does not guarantee legal trademark availability."),
-                       PAD, foot_y, inner_w, 28, 10, NSColor.tertiaryLabelColor())
-
     # --- language ---------------------------------------------------------------
 
     IT = {
@@ -1217,7 +1195,8 @@ if HAVE_GLYPHS:
         "Name availability": "Disponibilità nome",
         "No matches on Fontdata (not legal clearance). Double-click to open.":
             "Nessuna corrispondenza su Fontdata (non è una verifica legale). Doppio clic per aprire.",
-        "%d exact, %d similar": "%d esatti, %d simili",
+        "%d exact, %d similar, %d partial": "%d esatti, %d simili, %d parziali",
+        "Fontdata: %d partial": "Fontdata: %d parziali",
         "USPTO trademark: %s": "Marchio USPTO: %s",
         "Double-click to open.": "Doppio clic per aprire.",
         "Fontdata (%s): %s": "Fontdata (%s): %s",
@@ -1238,21 +1217,19 @@ if HAVE_GLYPHS:
         "Potential name conflict for '%s'": "Possibile conflitto per «%s»",
         "Similar typeface names found for '%s'": "Nomi simili trovati per «%s»",
         "No matches found for '%s'": "Nessuna corrispondenza per «%s»",
-        "Source: namecheck.fontdata.com · Queried string: '%s'":
-            "Fonte: namecheck.fontdata.com · Ricerca: «%s»",
-        "Exact matches (100%)": "Corrispondenze esatte (100%)",
-        "Similar names (80–90%)": "Nomi simili (80–90%)",
-        "USPTO trademark": "Marchio USPTO",
-        "None listed": "Nessuno registrato",
-        "Match confidence breakdown": "Distribuzione corrispondenze",
-        "100%  Exact match": "100%  Esatta",
-        "90%   Very close": "90%   Molto simile",
-        "80%   Close": "80%   Simile",
-        "50%   Partial": "50%   Parziale",
-        "40%   Loose": "40%   Larga",
-        "30%   Broad": "30%   Ampia",
-        "Sources: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. Absence in Fontdata does not guarantee legal trademark availability.":
-            "Fonti: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. L'assenza su Fontdata non garantisce la disponibilità legale del marchio.",
+        "Exact": "Esatto",
+        "Similar": "Simile",
+        "Partial": "Parziale",
+        "Match": "Tipo",
+        "Font Name": "Nome font",
+        "Source": "Fonte",
+        "Designer / Foundry": "Designer / Fonderia",
+        "Similar typeface name": "Nome simile",
+        "Exact: %d · Similar: %d · Partial: %d": "Esatti: %d · Simili: %d · Parziali: %d",
+        "USPTO trademark: None listed": "Marchio USPTO: nessuno registrato",
+        "Sources: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. Double-click a row to open. Not legal clearance.":
+            "Fonti: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. Doppio clic su una riga per aprire. Non è una verifica legale.",
+        "No matching fonts found on Fontdata.": "Nessun font corrispondente trovato su Fontdata.",
         "Family name updated to '%s'. Click Apply to Font to write parameters.":
             "Nome famiglia aggiornato a «%s». Clicca Applica al font per salvare i parametri.",
     }
@@ -1326,6 +1303,7 @@ if HAVE_GLYPHS:
             self.selected = None
             self._rows = []
             self._check_urls = []
+            self._nc_match_urls = []
             self._namecheck_cache = {}
             self._namecheck_errors = {}
             self._namecheck_inflight = set()
@@ -1398,10 +1376,29 @@ if HAVE_GLYPHS:
             w.nc_box.check = vanilla.Button((-380, 0, 110, 24), tr("Check"), callback=self._nc_check_clicked)
             w.nc_box.open_web = vanilla.Button((-260, 0, 130, 24), tr("Open Fontdata"), callback=self._nc_open_clicked)
             w.nc_box.use_name = vanilla.Button((-120, 0, 120, 24), tr("Set Family"), callback=self._nc_use_clicked)
-            self.nc_view = NameCheckView.alloc().initWithFrame_(NSMakeRect(0, 0, 880, 440))
-            w.nc_box.scroll = vanilla.ScrollView((0, 34, 0, 0), self.nc_view, hasHorizontalScroller=False,
-                                                 autohidesScrollers=True)
-            w.nc_box.scroll.getNSScrollView().setBackgroundColor_(NSColor.textBackgroundColor())
+
+            w.nc_box.banner = vanilla.Box((0, 34, 0, 56))
+            w.nc_box.banner.headline = vanilla.TextBox((14, 10, -290, 18), "")
+            w.nc_box.banner.headline.getNSTextField().setFont_(NSFont.boldSystemFontOfSize_(13))
+            w.nc_box.banner.subline = vanilla.TextBox((14, 30, -290, 16), "", sizeStyle="small")
+            w.nc_box.banner.subline.getNSTextField().setTextColor_(NSColor.secondaryLabelColor())
+            w.nc_box.banner.counts = vanilla.TextBox((-280, 18, -14, 18), "", sizeStyle="small", alignment="right")
+            w.nc_box.banner.counts.getNSTextField().setTextColor_(NSColor.secondaryLabelColor())
+
+            nc_columns = [
+                dict(title=tr("Match"), key="kind", width=86),
+                dict(title=tr("Font Name"), key="name", width=210),
+                dict(title=tr("Source"), key="source", width=190),
+                dict(title=tr("Designer / Foundry"), key="detail"),
+            ]
+            w.nc_box.matches = vanilla.List((0, 98, 0, -24), [], columnDescriptions=nc_columns,
+                                            doubleClickCallback=self._nc_match_double_clicked, drawFocusRing=False)
+            w.nc_box.note = vanilla.TextBox(
+                (0, -18, 0, 16),
+                tr("Sources: MyFonts, Adobe Fonts, Google Fonts, Seemann, ATF, USPTO. Double-click a row to open. Not legal clearance."),
+                sizeStyle="mini",
+            )
+            w.nc_box.note.getNSTextField().setTextColor_(NSColor.tertiaryLabelColor())
 
             w.rule = vanilla.HorizontalLine((PAD, -66, -PAD, 1))
             w.sel_label = vanilla.TextBox((PAD, -52, 210, 18), "", sizeStyle="small")
@@ -1483,7 +1480,7 @@ if HAVE_GLYPHS:
                 fam_key = e.family.lower()
                 nc = self._namecheck_cache.get(fam_key)
                 if nc:
-                    has_hits = bool(nc["exact"] or nc["similar"] or nc["trademark"])
+                    has_hits = bool(nc["exact"] or nc["similar"] or nc.get("partial") or nc["trademark"])
                     items.append(dict(
                         mark=MARKS["warning" if has_hits else None],
                         check=tr("Name availability"),
@@ -1593,9 +1590,9 @@ if HAVE_GLYPHS:
 
         @staticmethod
         def _format_namecheck_detail(nc):
-            if not nc["exact"] and not nc["similar"] and not nc["trademark"]:
+            if not nc["exact"] and not nc["similar"] and not nc.get("partial") and not nc["trademark"]:
                 return tr("No matches on Fontdata (not legal clearance). Double-click to open.")
-            parts = [tr("%d exact, %d similar") % (nc["exact"], nc["similar"])]
+            parts = [tr("%d exact, %d similar, %d partial") % (nc["exact"], nc["similar"], nc.get("partial", 0))]
             if nc["trademark"]:
                 parts.append(tr("USPTO trademark: %s") % nc["trademark"])
             parts.append(tr("Double-click to open."))
@@ -1624,6 +1621,8 @@ if HAVE_GLYPHS:
                     nc_text, nc_color = tr("Fontdata: USPTO trademark"), NSColor.systemRedColor()
                 elif nc["similar"] > 0:
                     nc_text, nc_color = tr("Fontdata: %d similar") % nc["similar"], NSColor.systemOrangeColor()
+                elif nc.get("partial", 0) > 0:
+                    nc_text, nc_color = tr("Fontdata: %d partial") % nc["partial"], NSColor.systemOrangeColor()
                 else:
                     nc_text, nc_color = tr("Fontdata: no matches"), NSColor.systemGreenColor()
             elif fam_key in self._namecheck_errors:
@@ -1639,12 +1638,69 @@ if HAVE_GLYPHS:
             self.w.nc_box.check.enable(bool(query) and not checking)
             self.w.nc_box.open_web.enable(bool(query))
             self.w.nc_box.use_name.enable(bool(query) and query != fam)
-            self.nc_view.set_state(
-                query,
-                checking=checking,
-                result=self._namecheck_cache.get(q_key),
-                error=self._namecheck_errors.get(q_key),
-            )
+
+            banner = self.w.nc_box.banner
+            cached = self._namecheck_cache.get(q_key)
+            err = self._namecheck_errors.get(q_key)
+            rows = []
+            urls = []
+
+            if checking:
+                banner.headline.set(tr("Checking '%s' on Fontdata…") % query)
+                banner.headline.getNSTextField().setTextColor_(NSColor.labelColor())
+                banner.subline.set(tr("Querying MyFonts, Adobe Fonts, Google Fonts, historical catalogs, and USPTO trademarks."))
+                banner.counts.set("")
+            elif err:
+                banner.headline.set(tr("Could not reach namecheck.fontdata.com"))
+                banner.headline.getNSTextField().setTextColor_(NSColor.systemRedColor())
+                banner.subline.set(err)
+                banner.counts.set("")
+            elif cached:
+                exact, similar, partial, tm = cached["exact"], cached["similar"], cached.get("partial", 0), cached["trademark"]
+                if exact > 0 or tm:
+                    tone, headline = NSColor.systemRedColor(), tr("Potential name conflict for '%s'") % cached["query"]
+                elif similar > 0 or partial > 0:
+                    tone, headline = NSColor.systemOrangeColor(), tr("Similar typeface names found for '%s'") % cached["query"]
+                else:
+                    tone, headline = NSColor.systemGreenColor(), tr("No matches found for '%s'") % cached["query"]
+                banner.headline.set(headline)
+                banner.headline.getNSTextField().setTextColor_(tone)
+                if tm:
+                    banner.subline.set(cached.get("trademark_detail") or (tr("USPTO trademark: %s") % tm))
+                else:
+                    banner.subline.set(tr("USPTO trademark: None listed"))
+                banner.counts.set(tr("Exact: %d · Similar: %d · Partial: %d") % (exact, similar, partial))
+                matches = cached.get("matches") or []
+                if matches:
+                    for m in matches:
+                        rows.append(dict(
+                            kind=tr(m["kind"]),
+                            name=m["name"],
+                            source=m["source"],
+                            detail=tr(m["detail"]) if m["detail"] == "Similar typeface name" else m["detail"],
+                        ))
+                        urls.append(m.get("url"))
+                else:
+                    rows.append(dict(kind="—", name=cached["query"], source="Fontdata",
+                                     detail=tr("No matching fonts found on Fontdata.")))
+                    urls.append(cached.get("url"))
+            else:
+                banner.headline.set(tr("Fontdata Name & Trademark Check"))
+                banner.headline.getNSTextField().setTextColor_(NSColor.labelColor())
+                banner.subline.set(tr("Click Check to query '%s' on namecheck.fontdata.com.") % query)
+                banner.counts.set("")
+
+            self._nc_match_urls = urls
+            self.w.nc_box.matches.set(rows)
+
+        @guarded
+        def _nc_match_double_clicked(self, sender):
+            sel = sender.getSelection()
+            if not sel:
+                return
+            idx = sel[0]
+            if 0 <= idx < len(self._nc_match_urls) and self._nc_match_urls[idx]:
+                NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(self._nc_match_urls[idx]))
 
         def _maybe_autocheck_name(self):
             query = (self.w.nc_box.input.get() or "").strip() or self.engine.family
