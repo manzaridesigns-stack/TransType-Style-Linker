@@ -1,8 +1,11 @@
 # encoding: utf-8
+import io
+import json
 import os
 import re
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(
     0,
@@ -283,6 +286,56 @@ class TestEngineV3(unittest.TestCase):
         engine = tsl.Engine(font, tsl.PRESET_BY_KEY["myfonts"])
         self.assertEqual(len(engine.styles), 1)
         self.assertEqual(engine.skipped, 1)
+
+    def test_fontdata_namecheck_parses_matches_and_trademark(self):
+        payload = {
+            "data": {
+                "query": "Helvetica Neue",
+                "confidence": {"1.0": 9, "0.9": 12, "0.8": 46, "0.5": 98},
+                "trademark": "MONOTYPE IMAGING INC.",
+            }
+        }
+        fake_resp = io.BytesIO(json.dumps(payload).encode("utf-8"))
+        fake_resp.__enter__ = lambda s: s
+        fake_resp.__exit__ = lambda s, *a: False
+
+        with mock.patch("urllib.request.urlopen", return_value=fake_resp) as mocked:
+            res = tsl.check_fontdata_name("Helvetica Neue")
+
+        req = mocked.call_args[0][0]
+        self.assertEqual(req.full_url, "https://namecheck.fontdata.com/api/?q=Helvetica+Neue")
+        self.assertEqual(res["exact"], 9)
+        self.assertEqual(res["similar"], 58)
+        self.assertEqual(res["trademark"], "MONOTYPE IMAGING INC.")
+        self.assertEqual(res["url"], "https://namecheck.fontdata.com/?q=Helvetica+Neue")
+
+    def test_fontdata_namecheck_unused_and_validation(self):
+        payload = {
+            "data": {
+                "query": "BrandNewFace",
+                "confidence": {"1.0": 0, "0.9": 0, "0.8": 0},
+                "trademark": False,
+            }
+        }
+        fake_resp = io.BytesIO(json.dumps(payload).encode("utf-8"))
+        fake_resp.__enter__ = lambda s: s
+        fake_resp.__exit__ = lambda s, *a: False
+
+        with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+            res = tsl.check_fontdata_name("BrandNewFace")
+        self.assertEqual(res["exact"], 0)
+        self.assertEqual(res["similar"], 0)
+        self.assertFalse(res["trademark"])
+
+        with self.assertRaises(ValueError):
+            tsl.check_fontdata_name("   ")
+
+        err_resp = io.BytesIO(json.dumps({"error": {"message": "Rate limited"}}).encode("utf-8"))
+        err_resp.__enter__ = lambda s: s
+        err_resp.__exit__ = lambda s, *a: False
+        with mock.patch("urllib.request.urlopen", return_value=err_resp):
+            with self.assertRaises(RuntimeError):
+                tsl.check_fontdata_name("Any")
 
 
 if __name__ == "__main__":

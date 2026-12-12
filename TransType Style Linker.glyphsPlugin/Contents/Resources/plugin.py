@@ -1,23 +1,30 @@
 # encoding: utf-8
 # MenuTitle: TransType Style Linker
 """
-TransType Style Linker 3.1 -- general plugin & script for Glyphs 3 and 4.
+TransType Style Linker 3.2 -- general plugin & script for Glyphs 3 and 4.
 
 Reads the active instances of the frontmost font, works out RIBBI style linking and the
 OpenType names (IDs 1, 2, 3, 6, 16, 17) from the instance names, shows the result as a
-grid, a table and a list of checks, and writes it back to the instances on request.
+grid, a table and a list of checks, writes it back to the instances on request, and
+optionally checks family-name availability via the public Fontdata Name Check API.
 
 Layout of this file
     1. Vocabulary      one table of weight / width / slope terms and their abbreviations
     2. Naming helpers  tokenising, fitting names into the 29 / 31 character limits
-    3. Engine          Style (one instance) and Engine (the family)
+    3. Engine          Style (one instance), Engine (the family), and Fontdata check
     4. Interface       a custom RIBBI grid, a table, a list of checks
     5. Plugin          menu entry
 """
 
 import functools
+import json
 import re
+import ssl
+import threading
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import OrderedDict, namedtuple
 
 try:
@@ -26,9 +33,9 @@ try:
     from AppKit import (
         NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
         NSLineBreakByTruncatingTail, NSMenuItem, NSMutableParagraphStyle,
-        NSParagraphStyleAttributeName, NSRectFill, NSView, NSViewWidthSizable,
+        NSParagraphStyleAttributeName, NSRectFill, NSView, NSViewWidthSizable, NSWorkspace,
     )
-    from Foundation import NSLocale, NSMakeRect, NSString
+    from Foundation import NSLocale, NSMakeRect, NSOperationQueue, NSString, NSURL
     from GlyphsApp import GSCustomParameter, Glyphs, WINDOW_MENU
     from GlyphsApp.plugins import GeneralPlugin
     HAVE_GLYPHS = True
@@ -40,6 +47,11 @@ except (ImportError, SyntaxError):  # engine can still be imported and tested ou
 
     class objc(object):  # stand-in so the module imports outside Glyphs
         python_method = staticmethod(lambda f: f)
+
+try:
+    from PyObjCTools import AppHelper
+except ImportError:
+    AppHelper = None
 
 try:
     from GlyphsApp import INSTANCETYPEVARIABLE
@@ -816,6 +828,48 @@ def _replace_name_entries(inst, entries):
         inst.customParameters.append(GSCustomParameter("Name Table Entry", "%d;%s" % (name_id, text)))
 
 
+FONTDATA_API_URL = "https://namecheck.fontdata.com/api/"
+FONTDATA_WEB_URL = "https://namecheck.fontdata.com/"
+FONTDATA_USER_AGENT = "TransTypeStyleLinker/3.2 (Glyphs Plugin)"
+
+
+def _ssl_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def check_fontdata_name(family_name, timeout=6.0):
+    """Query the public namecheck.fontdata.com API for typeface and USPTO trademark matches."""
+    query = (family_name or "").strip()
+    if not query:
+        raise ValueError("Empty family name.")
+    qs = urllib.parse.urlencode({"q": query})
+    req = urllib.request.Request(
+        FONTDATA_API_URL + "?" + qs,
+        headers={"User-Agent": FONTDATA_USER_AGENT, "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if isinstance(payload, dict) and payload.get("error"):
+        msg = payload["error"].get("message") if isinstance(payload["error"], dict) else str(payload["error"])
+        raise RuntimeError(msg or "Fontdata API error")
+    data = payload.get("data") or {}
+    conf = data.get("confidence") or {}
+    exact = int(conf.get("1.0", 0) or 0)
+    similar = int(conf.get("0.9", 0) or 0) + int(conf.get("0.8", 0) or 0)
+    trademark = data.get("trademark") or False
+    return {
+        "query": data.get("query") or query,
+        "exact": exact,
+        "similar": similar,
+        "trademark": trademark,
+        "url": FONTDATA_WEB_URL + "?" + qs,
+    }
+
+
 # ==============================================================================
 # 4. INTERFACE
 # ==============================================================================
@@ -985,6 +1039,16 @@ if HAVE_GLYPHS:
             "Abbrevia solo ciò che non entra. ID 16/17 omessi se uguali a 1/2.",
         "Width in the family name, joined style names, the nine standard weights only.":
             "Larghezza nel nome della famiglia, stili uniti, solo i nove pesi standard.",
+        "Name Check": "Verifica nome",
+        "Checking '%s' on Fontdata…": "Controllo di «%s» su Fontdata…",
+        "Fontdata check failed: %s": "Controllo Fontdata non riuscito: %s",
+        "Name availability": "Disponibilità nome",
+        "No matches on Fontdata (not legal clearance). Double-click to open.":
+            "Nessuna corrispondenza su Fontdata (non è una verifica legale). Doppio clic per aprire.",
+        "%d exact, %d similar": "%d esatti, %d simili",
+        "USPTO trademark: %s": "Marchio USPTO: %s",
+        "Double-click to open.": "Doppio clic per aprire.",
+        "Fontdata (%s): %s": "Fontdata (%s): %s",
     }
 
     def _language():
@@ -1055,6 +1119,10 @@ if HAVE_GLYPHS:
             self.undo = None
             self.selected = None
             self._rows = []
+            self._check_urls = []
+            self._namecheck_family = None
+            self._namecheck_result = None
+            self._is_closed = False
             self._busy = False
             self.on_close = on_close
 
@@ -1074,6 +1142,7 @@ if HAVE_GLYPHS:
                                              [dict(title=tr(t)) for t in ("Grid", "Table", "Changes", "Checks")],
                                              callback=self._mode_changed)
             w.mode.set(view)
+            w.namecheck = vanilla.Button((-384, 72, 142, 24), tr("Name Check"), callback=self._check_name)
             w.preset = vanilla.PopUpButton((-230, 72, -PAD, 24), [tr(p.title) for p in PRESETS],
                                            callback=self._preset_changed)
             w.preset.set(PRESETS.index(self.preset))
@@ -1113,7 +1182,8 @@ if HAVE_GLYPHS:
                 dict(title=tr("Style"), key="style", width=220),
                 dict(title=tr("Detail"), key="detail"),
             ]
-            w.checks = vanilla.List((PAD, 108, -PAD, -76), [], columnDescriptions=check_columns, drawFocusRing=False)
+            w.checks = vanilla.List((PAD, 108, -PAD, -76), [], columnDescriptions=check_columns,
+                                    doubleClickCallback=self._check_double_clicked, drawFocusRing=False)
 
             w.rule = vanilla.HorizontalLine((PAD, -66, -PAD, 1))
             w.sel_label = vanilla.TextBox((PAD, -52, 210, 18), "", sizeStyle="small")
@@ -1185,8 +1255,22 @@ if HAVE_GLYPHS:
                     items = [dict(mark=MARKS[i.severity], check=tr(i.check),
                                   style=", ".join(s.name for s in i.styles[:3]) + (" …" if len(i.styles) > 3 else ""),
                                   detail=i.message) for i in issues]
+                    self._check_urls = [None] * len(items)
                 else:
                     items = [dict(mark=MARKS[None], check=tr("All checks"), style="", detail=tr("Nothing to fix."))]
+                    self._check_urls = [None]
+
+                if self._namecheck_result and self._namecheck_family == e.family:
+                    nc = self._namecheck_result
+                    has_hits = bool(nc["exact"] or nc["similar"] or nc["trademark"])
+                    items.append(dict(
+                        mark=MARKS["warning" if has_hits else None],
+                        check=tr("Name availability"),
+                        style=nc["query"],
+                        detail=self._format_namecheck_detail(nc),
+                    ))
+                    self._check_urls.append(nc["url"])
+
                 self.w.checks.set(items)
 
                 self.w.revert.enable(self.undo is not None)
@@ -1282,6 +1366,61 @@ if HAVE_GLYPHS:
             self._rebuild(trust_existing=False)
             self.w.status.set(tr("Recomputed from the instance names."))
 
+        @staticmethod
+        def _format_namecheck_detail(nc):
+            if not nc["exact"] and not nc["similar"] and not nc["trademark"]:
+                return tr("No matches on Fontdata (not legal clearance). Double-click to open.")
+            parts = [tr("%d exact, %d similar") % (nc["exact"], nc["similar"])]
+            if nc["trademark"]:
+                parts.append(tr("USPTO trademark: %s") % nc["trademark"])
+            parts.append(tr("Double-click to open."))
+            return " · ".join(parts)
+
+        @staticmethod
+        def _dispatch_main(fn):
+            if AppHelper is not None:
+                AppHelper.callAfter(fn)
+            else:
+                NSOperationQueue.mainQueue().addOperationWithBlock_(fn)
+
+        @guarded
+        def _check_name(self, sender):
+            family = self.engine.family
+            self.w.namecheck.enable(False)
+            self.w.status.set(tr("Checking '%s' on Fontdata…") % family)
+
+            def worker():
+                result, error = None, None
+                try:
+                    result = check_fontdata_name(family)
+                except Exception as exc:
+                    error = str(exc)
+                self._dispatch_main(lambda: self._namecheck_finished(family, result, error))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        @guarded
+        def _namecheck_finished(self, family, result, error):
+            if self._is_closed:
+                return
+            self.w.namecheck.enable(True)
+            if error is not None:
+                self.w.status.set(tr("Fontdata check failed: %s") % error)
+                return
+            self._namecheck_family = family
+            self._namecheck_result = result
+            self.refresh()
+            self.w.status.set(tr("Fontdata (%s): %s") % (result["query"], self._format_namecheck_detail(result)))
+
+        @guarded
+        def _check_double_clicked(self, sender):
+            sel = sender.getSelection()
+            if not sel:
+                return
+            idx = sel[0]
+            if 0 <= idx < len(self._check_urls) and self._check_urls[idx]:
+                NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(self._check_urls[idx]))
+
         @guarded
         def _apply(self, sender):
             if self.font not in Glyphs.fonts:
@@ -1318,6 +1457,7 @@ if HAVE_GLYPHS:
             self.w.status.set(tr("Reverted to the state before the last Apply."))
 
         def _closed(self, sender):
+            self._is_closed = True
             if self.on_close:
                 self.on_close(self)
 
