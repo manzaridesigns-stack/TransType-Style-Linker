@@ -12,7 +12,7 @@ sys.path.insert(
     os.path.join(
         os.path.dirname(__file__),
         "..",
-        "TransType Style Linker.glyphsPlugin",
+        "TypeName & Linker.glyphsPlugin",
         "Contents",
         "Resources",
     ),

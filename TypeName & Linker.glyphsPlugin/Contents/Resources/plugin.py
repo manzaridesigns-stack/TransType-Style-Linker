@@ -1,7 +1,7 @@
 # encoding: utf-8
-# MenuTitle: TransType Style Linker
+# MenuTitle: TypeName & Linker
 """
-TransType Style Linker 3.2 -- general plugin & script for Glyphs 3 and 4.
+TypeName & Linker 3.3 -- general plugin & script for Glyphs 3 and 4.
 
 Reads the active instances of the frontmost font, works out RIBBI style linking and the
 OpenType names (IDs 1, 2, 3, 6, 16, 17) from the instance names, shows the result as a
@@ -139,8 +139,8 @@ WIN_LIMIT = 31
 #   gf_weights       only the nine Google Fonts weight names are accepted
 Preset = namedtuple("Preset", "key title abbreviate spelling width_in_family omit_redundant gf_weights note")
 PRESETS = [
-    Preset("myfonts", "MyFonts / TransType", "always", "written", False, False, False,
-           "Windows family always abbreviated, IDs 16/17 always written. Reproduces version 2.0."),
+    Preset("myfonts", "MyFonts / RIBBI", "always", "written", False, False, False,
+           "Windows family always abbreviated, IDs 16/17 always written."),
     Preset("adobe", "Adobe", "needed", "written", False, True, False,
            "Abbreviates only what does not fit. IDs 16/17 omitted when equal to 1/2."),
     Preset("google", "Google Fonts", "needed", "joined", True, True, True,
@@ -831,7 +831,7 @@ def _replace_name_entries(inst, entries):
 
 FONTDATA_API_URL = "https://namecheck.fontdata.com/api/"
 FONTDATA_WEB_URL = "https://namecheck.fontdata.com/"
-FONTDATA_USER_AGENT = "TransTypeStyleLinker/3.2 (Glyphs Plugin)"
+FONTDATA_USER_AGENT = "TypeNameAndLinker/3.3 (Glyphs Plugin)"
 
 
 def _ssl_context():
@@ -1178,9 +1178,9 @@ if HAVE_GLYPHS:
         "Style name (ID 17)": "Nome stile (ID 17)", "Variable font": "Font variabile",
         "Google Fonts weight": "Peso Google Fonts",
         "Open a font first.": "Apri prima un font.",
-        "MyFonts / TransType": "MyFonts / TransType",
-        "Windows family always abbreviated, IDs 16/17 always written. Reproduces version 2.0.":
-            "Famiglia Windows sempre abbreviata, ID 16/17 sempre scritti. Riproduce la versione 2.0.",
+        "MyFonts / RIBBI": "MyFonts / RIBBI",
+        "Windows family always abbreviated, IDs 16/17 always written.":
+            "Famiglia Windows sempre abbreviata, ID 16/17 sempre scritti.",
         "Abbreviates only what does not fit. IDs 16/17 omitted when equal to 1/2.":
             "Abbrevia solo ciò che non entra. ID 16/17 omessi se uguali a 1/2.",
         "Width in the family name, joined style names, the nine standard weights only.":
@@ -1268,7 +1268,7 @@ if HAVE_GLYPHS:
             try:
                 return method(self, *args, **kwargs)
             except Exception:
-                print("TransType Style Linker:\n" + traceback.format_exc())
+                print("TypeName & Linker:\n" + traceback.format_exc())
                 try:
                     self.w.status.set(tr("Something went wrong. Details are in the Macro Window."))
                     Glyphs.showMacroWindow()
@@ -1276,8 +1276,8 @@ if HAVE_GLYPHS:
                     pass
         return wrapper
 
-    DEFAULTS_PRESET = "com.unio.TransTypeStyleLinker.preset"
-    DEFAULTS_VIEW = "com.unio.TransTypeStyleLinker.view"
+    DEFAULTS_PRESET = "com.unio.TypeNameAndLinker.preset"
+    DEFAULTS_VIEW = "com.unio.TypeNameAndLinker.view"
 
     def get_default(key):
         try:
@@ -1311,8 +1311,8 @@ if HAVE_GLYPHS:
             self._busy = False
             self.on_close = on_close
 
-            self.w = vanilla.Window((960, 680), "TransType Style Linker", minSize=(880, 520),
-                                    autosaveName="com.unio.TransTypeStyleLinker.window")
+            self.w = vanilla.Window((960, 680), "TypeName & Linker", minSize=(880, 520),
+                                    autosaveName="com.unio.TypeNameAndLinker.window")
             w = self.w
 
             w.family = vanilla.TextBox((PAD, 14, -320, 26), "")
@@ -1789,9 +1789,9 @@ if HAVE_GLYPHS:
             self.undo = engine.undo
             mismatches = engine.verify()
             for line in problems:
-                print("TransType Style Linker: " + line)
+                print("TypeName & Linker: " + line)
             for name, field, expected, stored in mismatches:
-                print("TransType Style Linker: %s / %s: expected %r, font has %r" % (name, field, expected, stored))
+                print("TypeName & Linker: %s / %s: expected %r, font has %r" % (name, field, expected, stored))
             count = len(engine.all)
             message = tr("Wrote 1 instance.") if count == 1 else tr("Wrote %d instances.") % count
             if mismatches:
@@ -1809,7 +1809,7 @@ if HAVE_GLYPHS:
                 return
             problems = self.engine.restore(self.undo)
             for line in problems:
-                print("TransType Style Linker: " + line)
+                print("TypeName & Linker: " + line)
             self.undo = None
             self._rebuild()
             self.w.status.set(tr("Reverted to the state before the last Apply."))
@@ -1824,11 +1824,11 @@ if HAVE_GLYPHS:
 # 5. PLUGIN
 # ==============================================================================
 
-class TransTypeStyleLinkerPlugin(GeneralPlugin):
+class TypeNameAndLinkerPlugin(GeneralPlugin):
 
     @objc.python_method
     def settings(self):
-        self.name = Glyphs.localize({"en": "TransType Style Linker", "it": "TransType Style Linker"})
+        self.name = Glyphs.localize({"en": "TypeName & Linker", "it": "TypeName & Linker"})
         self._window = None
 
     @objc.python_method
@@ -1862,4 +1862,4 @@ if __name__ == "__main__" and HAVE_GLYPHS:
     if Glyphs.font:
         StyleLinkerWindow(Glyphs.font)
     else:
-        Glyphs.showNotification("TransType Style Linker", "Open a font first.")
+        Glyphs.showNotification("TypeName & Linker", "Open a font first.")

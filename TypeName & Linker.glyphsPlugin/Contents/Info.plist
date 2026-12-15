@@ -7,19 +7,19 @@
 	<key>CFBundleExecutable</key>
 	<string>plugin</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.unio.TransTypeStyleLinker</string>
+	<string>com.unio.TypeNameAndLinker</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>TransType Style Linker</string>
+	<string>TypeName &amp; Linker</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.2.2</string>
+	<string>3.3</string>
 	<key>CFBundleVersion</key>
-	<string>3.2.2</string>
+	<string>3.3</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Nicola Manzari / UNIO (MIT License)</string>
 	<key>NSPrincipalClass</key>
-	<string>TransTypeStyleLinkerPlugin</string>
+	<string>TypeNameAndLinkerPlugin</string>
 	<key>PyMainFileNames</key>
 	<array>
 		<string>plugin.py</string>
