@@ -1023,7 +1023,7 @@ def check_fontdata_name(family_name, timeout=6.0):
 if HAVE_GLYPHS:
 
     PAD = 20
-    LABEL_W = 190
+    LABEL_W = 175
     GAP = 8
     ROW_H = 50
     SECTION_H = 34
@@ -1064,11 +1064,22 @@ if HAVE_GLYPHS:
             return True
 
         @objc.python_method
+        def _clip_width(self):
+            sv = self.enclosingScrollView()
+            if sv is not None:
+                return max(480.0, sv.contentSize().width)
+            return max(480.0, self.frame().size.width)
+
+        def resizeWithOldSuperviewSize_(self, oldSize):
+            self.setFrameSize_((self._clip_width(), self.frame().size.height))
+            self.setNeedsDisplay_(True)
+
+        @objc.python_method
         def set_data(self, sections, selected, severity):
             self.sections, self.selected, self.severity = sections, selected, severity
             rows = sum(len(s["rows"]) for s in sections)
             height = PAD * 2 + len(sections) * SECTION_H + rows * ROW_H
-            self.setFrameSize_((self.frame().size.width, max(height, 200)))
+            self.setFrameSize_((self._clip_width(), max(height, 200)))
             self.setNeedsDisplay_(True)
 
         def drawRect_(self, dirty):
@@ -1418,6 +1429,8 @@ if HAVE_GLYPHS:
             self.refresh()
             w.status.set(tr(self.preset.note))
             w.open()
+            self.grid.setFrameSize_((self.grid._clip_width(), self.grid.frame().size.height))
+            self.grid.setNeedsDisplay_(True)
             if view == 4:
                 self._maybe_autocheck_name()
 
